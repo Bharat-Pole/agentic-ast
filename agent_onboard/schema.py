@@ -88,7 +88,7 @@ def build_canonical(evidence: dict, resolution: dict, meta: dict) -> dict:
         "config_surface": {
             "reads": cfg.get("config_reads", []),
             "env_example_keys": cfg.get("env_example_keys", []),
-            "required_unresolved": cfg.get("required_unresolved", []),
+            "required_unresolved": list(dict.fromkeys(cfg.get("required_unresolved", []))),
         },
         "security_findings": {
             "secrets": cfg.get("secret_findings", []),   # already redacted
@@ -98,8 +98,9 @@ def build_canonical(evidence: dict, resolution: dict, meta: dict) -> dict:
         "provenance": ast.get("provenance", {}),
         "build_blockers": {
             **ast.get("build_blockers", {}),
-            "required_config_unresolved": cfg.get("required_unresolved", []),
-            "hardcoded_credentials": [s["identifier"] for s in cfg.get("secret_findings", [])],
+            "required_config_unresolved": list(dict.fromkeys(cfg.get("required_unresolved", []))),
+            "hardcoded_credentials": list(dict.fromkeys(
+                s["identifier"] for s in cfg.get("secret_findings", []))),
         },
         "open_questions_for_human": res.get("open_questions_for_human", []),
     }

@@ -138,6 +138,32 @@
     "orchestration": { "coordinator_when": "coordinator_marker" }
   },
 
+  "agno": {
+    "_comment": "Agno (ex-phidata) framework: Agent(name=..., model=<wrapper ctor>, tools=[plain functions], instructions='...'). The model wrapper (AzureOpenAI, OpenAIChat, Gemini, ...) carries the model/deployment in its `id` kwarg, usually config-driven. Derived from the HR_NLP resource-allocation repo.",
+    "identify": { "import_signatures": ["agno", "phi.agent", "phidata"], "structure_markers": [] },
+    "agents": {
+      "strategy": "constructor_call",
+      "constructors": ["Agent", "Team", "Workflow"],
+      "child_keywords": ["team", "members", "agents"],
+      "tool_keywords": ["tools"],
+      "field_map": { "name": "agent_name", "model": "model_primary",
+                     "instructions": "system_prompt_ref", "description": "description" }
+    },
+    "model": {
+      "strategy": "constructor_keyword",
+      "constructors": ["AzureOpenAI", "OpenAIChat", "Gemini", "Claude", "Groq",
+                       "Ollama", "Mistral", "AwsBedrock", "DeepSeek"],
+      "keyword": "id",
+      "gap_note": "model wrapper `id` kwarg — usually config/env-driven; confirm the deployed value via config or telemetry"
+    },
+    "tools":  { "strategy": "keyword_list" },
+    "schemas":{ "strategy": "from_signature" },
+    "permission": { "strategy": "function_walk" },
+    "entry_point": { "conventional_var_names": ["agent", "app"],
+                     "conventional_files": ["agent.py", "app.py", "main.py"] },
+    "orchestration": { "coordinator_when": "has_children" }
+  },
+
   "custom-loop": {
     "_comment": "No framework. Agents are prompt constants; model is a function default; tools are a dispatch dict; schemas are Pydantic Input classes. This is the profile derived from the CCA customer-support repo.",
     "identify": { "import_signatures": [], "structure_markers": ["run_agent_loop", "DISPATCH"] },

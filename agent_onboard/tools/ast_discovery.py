@@ -747,6 +747,7 @@ def discover(root: "Path", forced=None) -> dict:
         root_candidates = [a["name"] for a in agents if coord_key in a["name"]]
     else:
         root_candidates = roots if not gentry else [gentry]
+    root_candidates = list(dict.fromkeys(root_candidates))
 
     writes = [t["name"] for t in tools if t["tool_permission"] == "write"]
     unver = [t["name"] for t in tools]

@@ -10,6 +10,8 @@ spec.json
 spec_mock.json
 hsa_spec.json
 nwa_spec.json
+hra_spec.json
 *_canonical.json
 Hub_Spoke_repo/
 northwind-support-agent/
+HR_NLP/
