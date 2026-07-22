@@ -8,4 +8,8 @@ __pycache__/
 # Generated specs / local test output
 spec.json
 spec_mock.json
+hsa_spec.json
+nwa_spec.json
 *_canonical.json
+Hub_Spoke_repo/
+northwind-support-agent/

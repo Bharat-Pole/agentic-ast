@@ -96,6 +96,10 @@ def resolve(node, mod):
                 nm = inner.id if isinstance(inner, ast.Name) else "expr"
                 tmpl += "{" + nm + "}"; slots.append(nm)
         return {"template": tmpl, "slots": slots}, "L2", "template with runtime slots — not rendered"
+    if isinstance(node, ast.Subscript):
+        base = node.value.id if isinstance(node.value, ast.Name) else "expr"
+        key = node.slice.value if isinstance(node.slice, ast.Constant) else "?"
+        return f"<{base}[{key}]>", "L3", "config/dict lookup at runtime — confirm actual value"
     if isinstance(node, ast.Call):
         fn = cname(node.func) or "?"
         return f"<runtime:{fn}>", "L3", f"runtime via {fn}() — confirm against telemetry"
@@ -226,9 +230,70 @@ def _router_targets(mod, call):
     return []
 
 
+def agents_decorated_class(mods, sec):
+    """Agents are classes marked by a metadata decorator (@agent(name=..., role=...))
+    and/or registered via Registration-object constructor calls
+    (agent_registry.register(AgentRegistration(name=..., agent_class=...)))."""
+    decos = set(sec.get("decorators", []))
+    reg_ctors = set(sec.get("registration_ctors", []))
+    fmap = sec.get("field_map", {})
+    init_fields = sec.get("init_call_fields", {})     # callee name -> canonical field
+    out, seen = [], {}
+    for m in mods:
+        for cls in ast.walk(m.tree):
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            for d in cls.decorator_list:
+                if not (isinstance(d, ast.Call) and cname(d.func) in decos):
+                    continue
+                a = {"name": cls.name, "constructor": f"@{cname(d.func)} class",
+                     "location": f"{m.rel}:{cls.lineno}", "fields": {},
+                     "children": [], "tools": [], "_prov": {}}
+                for kw in d.keywords:
+                    if kw.arg == "name" and isinstance(kw.value, ast.Constant):
+                        a["name"] = kw.value.value
+                    canon = fmap.get(kw.arg, kw.arg)
+                    v, tier, gap = resolve(kw.value, m)
+                    a["fields"][canon] = v
+                    a["_prov"][canon] = prov(tier, f"{m.rel}:{kw.lineno}", gap)
+                # constants passed to well-known calls in the class body
+                # (e.g. PromptBuilder.build("coordinator.md") -> system_prompt_ref)
+                for c in ast.walk(cls):
+                    if isinstance(c, ast.Call) and cname(c.func) in init_fields \
+                       and c.args and isinstance(c.args[0], ast.Constant):
+                        canon = init_fields[cname(c.func)]
+                        a["fields"].setdefault(canon, c.args[0].value)
+                        a["_prov"].setdefault(canon, prov("L1", f"{m.rel}:{c.lineno}"))
+                seen[a["name"]] = a
+                out.append(a)
+    # registration constructor calls confirm decorated agents or add undecorated ones
+    for m in mods:
+        for node in ast.walk(m.tree):
+            if not (isinstance(node, ast.Call) and cname(node.func) in reg_ctors):
+                continue
+            kws = {kw.arg: kw.value for kw in node.keywords}
+            nm = kws.get("name")
+            if not isinstance(nm, ast.Constant):
+                continue
+            if nm.value in seen:
+                seen[nm.value]["fields"].setdefault("registered_at", f"{m.rel}:{node.lineno}")
+                continue
+            a = {"name": nm.value, "constructor": cname(node.func),
+                 "location": f"{m.rel}:{node.lineno}", "fields": {}, "children": [], "tools": [], "_prov": {}}
+            for kw in node.keywords:
+                if kw.arg != "name" and isinstance(kw.value, ast.Constant):
+                    canon = fmap.get(kw.arg, kw.arg)
+                    a["fields"][canon] = kw.value.value
+                    a["_prov"][canon] = prov("L1", f"{m.rel}:{kw.lineno}")
+            seen[a["name"]] = a
+            out.append(a)
+    return out, [], None
+
+
 AGENT_STRATEGIES = {"constructor_call": agents_constructor_call,
                     "prompt_constant": agents_prompt_constant,
-                    "builder": agents_builder}
+                    "builder": agents_builder,
+                    "decorated_class": agents_decorated_class}
 
 
 # ================================================= STRATEGY: model discovery
@@ -256,8 +321,26 @@ def model_function_default(mods, sec, agents):
     return out
 
 
+def model_constructor_keyword(mods, sec, agents):
+    """Model named as a keyword arg of a wrapper constructor, e.g.
+    GeminiModel(model_name=config["primary_model"]). Config-driven values
+    resolve to L3 with a gap note — the value lives outside the code."""
+    ctors = set(sec["constructors"]); key = sec.get("keyword", "model_name"); out = {}
+    for m in mods:
+        for node in ast.walk(m.tree):
+            if isinstance(node, ast.Call) and cname(node.func) in ctors:
+                for kw in node.keywords:
+                    if kw.arg == key:
+                        v, tier, gap = resolve(kw.value, m)
+                        out.setdefault("model_primary",
+                                       {"value": v, **prov(tier, f"{m.rel}:{kw.lineno}",
+                                                           sec.get("gap_note") or gap)})
+    return out
+
+
 MODEL_STRATEGIES = {"from_agent_fields": model_from_agent_fields,
-                    "function_default": model_function_default}
+                    "function_default": model_function_default,
+                    "constructor_keyword": model_constructor_keyword}
 
 
 # ================================================= STRATEGY: tool discovery
@@ -342,10 +425,92 @@ def _json_schema_props(node):
     return {}
 
 
+def tools_class_registration(mods, sec, agents, prof):
+    """Tools are classes marked by @tool(name=..., permissions=[...]) and/or
+    registered via ToolRegistration(name=..., permissions=[...], tool_class=...).
+    Declared permission strings ("customer.read", "notification.send") are
+    deterministic evidence for the read/write split; the invoke() body is
+    walked for corroborating write signals. Schema comes from invoke()'s
+    signature."""
+    decos = set(sec.get("decorators", []))
+    reg_ctors = set(sec.get("registration_ctors", []))
+    method = sec.get("invoke_method", "invoke")
+    info = {}                                       # name -> declared/cls/mod/reg
+    for m in mods:
+        for cls in ast.walk(m.tree):
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            for d in cls.decorator_list:
+                if not (isinstance(d, ast.Call) and cname(d.func) in decos):
+                    continue
+                kws = {kw.arg: kw.value for kw in d.keywords}
+                nm = kws.get("name")
+                nm = nm.value if isinstance(nm, ast.Constant) else cls.name
+                perms = [e.value for e in getattr(kws.get("permissions"), "elts", [])
+                         if isinstance(e, ast.Constant)]
+                info[nm] = {"declared": perms, "cls": cls, "mod": m,
+                            "reg": f"{m.rel}:{cls.lineno}"}
+        for node in ast.walk(m.tree):
+            if not (isinstance(node, ast.Call) and cname(node.func) in reg_ctors):
+                continue
+            kws = {kw.arg: kw.value for kw in node.keywords}
+            nm = kws.get("name")
+            if not isinstance(nm, ast.Constant):
+                continue
+            e = info.setdefault(nm.value, {"declared": [], "cls": None, "mod": m, "reg": None})
+            e["reg"] = e["reg"] or f"{m.rel}:{node.lineno}"
+            perms = [x.value for x in getattr(kws.get("permissions"), "elts", [])
+                     if isinstance(x, ast.Constant)]
+            if perms and not e["declared"]:
+                e["declared"] = perms
+
+    P = SHARED["permission_signals"]
+    read_ops = set(P.get("declared_read_ops", []))
+    write_ops = set(P.get("declared_write_ops", []))
+    out = []
+    for name in sorted(info):
+        e = info[name]; ev = []; perm = None
+        ops = [p.rsplit(".", 1)[-1].lower() for p in e["declared"]]
+        if e["declared"]:
+            ev.append("declared permissions: " + ", ".join(e["declared"]))
+            if any(o in write_ops for o in ops):
+                perm = "write"; ev.append("declared op implies mutation")
+            elif ops and all(o in read_ops for o in ops):
+                perm = "read_unverified"
+                ev.append("all declared ops are read-class — needs human verification")
+        handler, props = None, {}
+        if e["cls"] is not None:
+            for fn in e["cls"].body:
+                if isinstance(fn, ast.FunctionDef) and fn.name == method:
+                    handler = f"{e['cls'].name}.{method}"
+                    for a_ in fn.args.args:
+                        if a_.arg == "self":
+                            continue
+                        t = "string"
+                        if isinstance(a_.annotation, ast.Name):
+                            t = {"str": "string", "int": "integer", "float": "number",
+                                 "bool": "boolean"}.get(a_.annotation.id, "string")
+                        props[a_.arg] = {"type": t}
+                    writes, http, _ = _write_signals(fn, mods, prof["permission"].get("hop_into", []))
+                    if writes:
+                        perm = "write"; ev.append("mutating call: " + ", ".join(sorted(set(writes))))
+                    if http:
+                        perm = "write"; ev.append("HTTP write: " + ", ".join(sorted(set(http))))
+        if perm is None:
+            perm = P["unknown_defaults_to"]
+            ev.append("no clear signal, defaulting to write")
+        out.append({"name": name, "tool_permission": perm, "verified_flag": False,
+                    "permission_evidence": "; ".join(ev), "handler": handler,
+                    "schema": {"type": "object", "properties": props},
+                    "registered_at": e["reg"]})
+    return out
+
+
 TOOL_STRATEGIES = {"keyword_list": tools_keyword_list,
                    "decorator_or_keyword": tools_decorator_or_keyword,
                    "dispatch_dict": tools_dispatch_dict,
-                   "function_declaration": tools_function_declaration}
+                   "function_declaration": tools_function_declaration,
+                   "class_registration": tools_class_registration}
 
 
 # ================================================= STRATEGY: schema discovery

@@ -12,6 +12,11 @@
       "read_method_prefixes": ["get_", "list_", "fetch_", "read_", "query_", "search_", "find_",
                                "lookup_", "describe_", "retrieve_", "check_"],
       "state_append_markers": ["append", "add", "insert"],
+      "declared_read_ops": ["read", "get", "list", "search", "query", "lookup",
+                            "retrieve", "view", "describe", "check"],
+      "declared_write_ops": ["send", "create", "update", "delete", "write", "notify",
+                             "submit", "execute", "publish", "approve", "process",
+                             "cancel", "remove"],
       "unknown_defaults_to": "write"
     },
     "blocking_fields": ["system_prompt_ref", "model_primary", "tool_permission"]
@@ -101,6 +106,36 @@
     "entry_point": { "conventional_var_names": ["agent", "root_agent", "support_agent"],
                      "conventional_files": ["agent.py", "main.py", "app.py"] },
     "orchestration": { "coordinator_when": "has_children" }
+  },
+
+  "class-registry": {
+    "_comment": "Enterprise class/registry pattern: agents and tools are classes carrying metadata decorators (@agent/@tool with name/role/permissions kwargs), registered into central registries via Registration-object constructors. Model is config-driven behind a wrapper ctor. Derived from the Hub-and-Spoke insurance repo.",
+    "identify": { "import_signatures": [],
+                  "structure_markers": ["agent_registry", "tool_registry", "mcp_registry",
+                                        "model_registry", "prompt_registry", "REGISTERED_AGENTS"] },
+    "agents": {
+      "strategy": "decorated_class",
+      "decorators": ["agent"],
+      "registration_ctors": ["AgentRegistration"],
+      "field_map": { "name": "agent_name", "role": "persona_role", "description": "description" },
+      "init_call_fields": { "build": "system_prompt_ref" }
+    },
+    "model": {
+      "strategy": "constructor_keyword",
+      "constructors": ["GeminiModel", "GenerativeModel", "VertexModel"],
+      "keyword": "model_name",
+      "gap_note": "config-driven (see configs/*.yaml, PRIMARY_MODEL env) — confirm actual model via config or telemetry"
+    },
+    "tools": {
+      "strategy": "class_registration",
+      "decorators": ["tool"],
+      "registration_ctors": ["ToolRegistration"],
+      "invoke_method": "invoke"
+    },
+    "schemas": { "strategy": "from_signature" },
+    "permission": { "strategy": "handler_walk", "hop_into": [] },
+    "entry_point": { "coordinator_name_contains": "Coordinator" },
+    "orchestration": { "coordinator_when": "coordinator_marker" }
   },
 
   "custom-loop": {
