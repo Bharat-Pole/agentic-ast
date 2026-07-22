@@ -36,11 +36,17 @@ class Mod:
         self.path, self.tree, self.root = path, tree, root
         self.rel = str(path.relative_to(root))
         self.constants, self.imports, self.import_lines = {}, {}, []
+        self.env_consts, self.symtab = {}, {}     # symtab shared repo-wide by parse_repo
         for n in tree.body:
             if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant):
                 for t in n.targets:
                     if isinstance(t, ast.Name):
                         self.constants[t.id] = (n.value.value, n.lineno)
+            elif isinstance(n, ast.Assign) and len(n.targets) == 1 \
+                    and isinstance(n.targets[0], ast.Name):
+                ek = _env_read(n.value)           # X = os.getenv("KEY", default)
+                if ek:
+                    self.env_consts[n.targets[0].id] = (ek[0], ek[1], n.lineno)
         for n in ast.walk(tree):
             if isinstance(n, ast.ImportFrom) and n.module:
                 self.import_lines.append(n.module)
@@ -66,11 +72,92 @@ def parse_repo(root: Path):
         except (OSError, SyntaxError):
             continue
         mods.append(Mod(p, tree, root))
+    symtab = build_symbol_table(mods)
+    for m in mods:
+        m.symtab = symtab                 # shared ref; resolve() follows imports through it
     return mods
 
 
 def cname(f):
     return f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else None)
+
+
+def _env_read(node):
+    """os.getenv("K", d) / os.environ["K"] / os.environ.get("K", d) -> (key, default) or None."""
+    if isinstance(node, ast.Call):
+        fn = cname(node.func)
+        env_get = (fn == "get" and isinstance(node.func, ast.Attribute)
+                   and (getattr(node.func.value, "attr", None) or
+                        getattr(node.func.value, "id", None)) == "environ")
+        if (fn == "getenv" or env_get) and node.args and isinstance(node.args[0], ast.Constant):
+            default = node.args[1].value \
+                if len(node.args) > 1 and isinstance(node.args[1], ast.Constant) else None
+            return node.args[0].value, default
+    if isinstance(node, ast.Subscript):
+        base = getattr(node.value, "attr", None) or getattr(node.value, "id", None)
+        if base == "environ" and isinstance(node.slice, ast.Constant):
+            return node.slice.value, None
+    return None
+
+
+# ============================================================ repo symbol table
+def _module_dotted(rel: str) -> str:
+    d = rel.replace("\\", "/")
+    d = d[:-3] if d.endswith(".py") else d
+    d = d.replace("/", ".")
+    return d[:-len(".__init__")] if d.endswith(".__init__") else d
+
+
+def build_symbol_table(mods):
+    """dotted module name -> Mod, plus unique-suffix aliases so src-layout
+    repos ('src.pkg.mod') also resolve by their import name ('pkg.mod')."""
+    index = {_module_dotted(m.rel): m for m in mods}
+    suffixes = {}
+    for dotted, m in list(index.items()):
+        parts = dotted.split(".")
+        for i in range(1, len(parts)):
+            suffixes.setdefault(".".join(parts[i:]), []).append(m)
+    for suf, ms in suffixes.items():
+        if suf not in index and len(ms) == 1:
+            index[suf] = ms[0]
+    return index
+
+
+def _lookup_symbol(mod, src_module, name, depth=0, seen=None):
+    """Resolve an imported name to a constant / env-backed default defined in
+    another repo module. Follows at most one re-export hop. None on miss."""
+    seen = seen or set()
+    if depth > 1 or (src_module, name) in seen:
+        return None
+    seen.add((src_module, name))
+    tm = mod.symtab.get(src_module)
+    if tm is None:
+        return None
+    if name in tm.constants:
+        v, ln = tm.constants[name]
+        return v, "L2", f"imported constant from {tm.rel}:{ln}"
+    if name in tm.env_consts:
+        key, default, ln = tm.env_consts[name]
+        if default is not None:
+            return default, "L2", f"env-backed: {key}, default from {tm.rel}:{ln} — confirm deployed value"
+        return f"<env:{key}>", "L3", f"env-backed: {key} with no default ({tm.rel}:{ln}) — runtime value"
+    if name in tm.imports:                        # re-export (e.g. package __init__)
+        return _lookup_symbol(tm, tm.imports[name], name, depth + 1, seen)
+    return None
+
+
+def _default_probe(mod, leaf):
+    """If exactly one module repo-wide defines DEFAULT_<LEAF> (or <LEAF>),
+    surface it as candidate evidence in the gap note. Never changes value/tier."""
+    all_mods = {id(m): m for m in mod.symtab.values()}.values()
+    for cand in (f"DEFAULT_{leaf.upper()}", leaf.upper()):
+        hits = [(m, m.constants[cand]) for m in all_mods if cand in m.constants]
+        if len(hits) == 1:
+            m, (v, ln) = hits[0]
+            return f"; candidate default {v!r} at {m.rel}:{ln}"
+        if hits:
+            return None                           # ambiguous — say nothing
+    return None
 
 
 # =================================================================== resolution
@@ -83,9 +170,35 @@ def resolve(node, mod):
         if node.id in mod.constants:
             v, ln = mod.constants[node.id]
             return v, "L2", None
+        if node.id in mod.env_consts:
+            key, default, ln = mod.env_consts[node.id]
+            if default is not None:
+                return default, "L2", f"env-backed: {key}, default at {mod.rel}:{ln} — confirm deployed value"
+            return f"<env:{key}>", "L3", f"env-backed: {key} with no default ({mod.rel}:{ln}) — runtime value"
         if node.id in mod.imports:
+            hit = _lookup_symbol(mod, mod.imports[node.id], node.id)
+            if hit:
+                return hit
             return f"<{node.id}>", "L2", f"defined in '{mod.imports[node.id]}' — cross-module"
         return f"<{node.id}>", "L3", "unresolved name"
+    if isinstance(node, ast.Attribute):
+        parts, cur = [node.attr], node.value      # flatten a.b.c leaf-first
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr); cur = cur.value
+        root_name = cur.id if isinstance(cur, ast.Name) else None
+        dotted = ".".join(([root_name] if root_name else ["expr"]) + list(reversed(parts)))
+        leaf = node.attr
+        if root_name and root_name in mod.imports:
+            base = mod.imports[root_name]
+            middle = list(reversed(parts))[:-1]   # attrs between root and leaf
+            # `import a.b as x; x.LEAF` -> base+middle ; `from a import b; b.LEAF` -> base.root+middle
+            for cand in (".".join([base] + middle), ".".join([base, root_name] + middle)):
+                hit = _lookup_symbol(mod, cand, leaf)
+                if hit:
+                    return hit
+        gap = "attribute on runtime object — confirm actual value"
+        note = _default_probe(mod, leaf)
+        return f"<{dotted}>", "L3", gap + (note or "")
     if isinstance(node, ast.JoinedStr):
         tmpl, slots = "", []
         for p in node.values:
@@ -114,6 +227,29 @@ def prov(tier, src, gap=None):
     return d
 
 
+def _name_list(val, m):
+    """Element names of a List/Tuple literal. If val is a Name, follow the
+    same-module assignment one hop. Returns (names, unresolved_gap_or_None)."""
+    if isinstance(val, ast.Name):
+        target = val.id
+        for stmt in ast.walk(m.tree):
+            tgt = None
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
+                    and isinstance(stmt.targets[0], ast.Name):
+                tgt = stmt.targets[0].id
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                tgt = stmt.target.id
+            if tgt == target and stmt.value is not None:
+                if isinstance(stmt.value, (ast.List, ast.Tuple)):
+                    val = stmt.value
+                break
+        if isinstance(val, ast.Name):
+            return [], f"<{target}> — list built dynamically, not a literal"
+    if isinstance(val, (ast.List, ast.Tuple)):
+        return [e.id for e in val.elts if isinstance(e, ast.Name)], None
+    return [], None
+
+
 # ================================================= STRATEGY: agent discovery
 def agents_constructor_call(mods, sec):
     ctors = set(sec["constructors"])
@@ -140,9 +276,14 @@ def agents_constructor_call(mods, sec):
                 a["_prov"]["model_primary"] = prov(tier, f"{m.rel}:{stmt.lineno}", gap)
             for kw in val.keywords:
                 if kw.arg in childk:
-                    a["children"] = [e.id for e in getattr(kw.value, "elts", []) if isinstance(e, ast.Name)]
+                    a["children"], _ = _name_list(kw.value, m)
                 elif kw.arg in toolk:
-                    a["tools"] = [e.id for e in getattr(kw.value, "elts", []) if isinstance(e, ast.Name)]
+                    a["tools"], unres = _name_list(kw.value, m)
+                    if unres:
+                        a["fields"]["tools_unresolved"] = unres
+                        a["_prov"]["tools_unresolved"] = prov(
+                            "L3", f"{m.rel}:{kw.value.lineno}",
+                            "tools list built dynamically — enumerate via profile or human")
                 else:
                     canon = fmap.get(kw.arg, kw.arg)
                     v, tier, gap = resolve(kw.value, m)

@@ -55,9 +55,9 @@ def diff_paths(a, b, path="$", out=None):
     elif isinstance(a, dict):
         for k in sorted(set(a) | set(b)):
             if k not in a:
-                out.append(f"{path}.{k}: only in snapshot" if len(out) < 20 else None)
-            elif k not in b:
                 out.append(f"{path}.{k}: only in current")
+            elif k not in b:
+                out.append(f"{path}.{k}: only in snapshot")
             else:
                 diff_paths(a[k], b[k], f"{path}.{k}", out)
     elif isinstance(a, list):
