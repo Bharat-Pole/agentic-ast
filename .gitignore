@@ -1,0 +1,11 @@
+# Secrets — config.py holds GEMINI_API_KEY and must never be committed
+config.py
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Generated specs / local test output
+spec.json
+spec_mock.json
+*_canonical.json

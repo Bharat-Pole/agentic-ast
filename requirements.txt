@@ -1,0 +1,4 @@
+# Only needed for the real LLM backend. The MockLLM runs with zero dependencies.
+# google-genai is the unified SDK (replaces the deprecated google-generativeai,
+# whose protos lack the thought_signature field Gemini 3 models require).
+google-genai>=1.0

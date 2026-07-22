@@ -1,0 +1,598 @@
+"""
+AST Discovery Engine  (framework-agnostic)
+==========================================
+
+One engine. Zero framework knowledge. Everything framework-specific is a
+profile in profiles.json that SELECTS a discovery strategy and supplies its
+parameters. Adding a framework = adding a profile, not editing this file.
+
+The engine implements a small library of strategies:
+
+  agents:      constructor_call | builder | prompt_constant
+  model:       from_agent_fields | function_default
+  tools:       keyword_list | decorator_or_keyword | dispatch_dict
+  schemas:     from_signature | pydantic_input
+  permission:  function_walk | handler_walk        (shared write-signal logic)
+
+Every recovered value carries a resolution tier (L1/L2/L3) and provenance.
+Source is read, never executed.
+
+Usage:
+    python engine.py <repo_path>                 # auto-detect framework
+    python engine.py <repo_path> --profile adk   # force a profile
+"""
+from __future__ import annotations
+import ast, json, sys, fnmatch
+from pathlib import Path
+
+HERE = Path(__file__).parent
+PROFILES = json.loads((HERE / "profiles.json").read_text(encoding="utf-8"))
+SHARED = PROFILES["_shared"]
+
+
+# ======================================================================= parse
+class Mod:
+    def __init__(self, path, tree, root):
+        self.path, self.tree, self.root = path, tree, root
+        self.rel = str(path.relative_to(root))
+        self.constants, self.imports, self.import_lines = {}, {}, []
+        for n in tree.body:
+            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant):
+                for t in n.targets:
+                    if isinstance(t, ast.Name):
+                        self.constants[t.id] = (n.value.value, n.lineno)
+        for n in ast.walk(tree):
+            if isinstance(n, ast.ImportFrom) and n.module:
+                self.import_lines.append(n.module)
+                for a in n.names:
+                    self.imports[a.asname or a.name] = n.module
+            elif isinstance(n, ast.Import):
+                for a in n.names:
+                    self.import_lines.append(a.name)
+                    self.imports[a.asname or a.name.split(".")[0]] = a.name
+
+
+def parse_repo(root: Path):
+    skip = ("__pycache__", "site-packages", ".venv", "node_modules",
+            "/tests/", "\\tests\\", "/test/", "\\test\\")
+    mods = []
+    for p in sorted(root.rglob("*.py")):
+        s = str(p)
+        if any(k in s for k in skip):
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(text, filename=str(p))
+        except (OSError, SyntaxError):
+            continue
+        mods.append(Mod(p, tree, root))
+    return mods
+
+
+def cname(f):
+    return f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else None)
+
+
+# =================================================================== resolution
+def resolve(node, mod):
+    """AST node -> (value, tier, gap). The resolution ladder."""
+    src = f"{mod.rel}:{getattr(node,'lineno','?')}"
+    if isinstance(node, ast.Constant):
+        return node.value, "L1", None
+    if isinstance(node, ast.Name):
+        if node.id in mod.constants:
+            v, ln = mod.constants[node.id]
+            return v, "L2", None
+        if node.id in mod.imports:
+            return f"<{node.id}>", "L2", f"defined in '{mod.imports[node.id]}' — cross-module"
+        return f"<{node.id}>", "L3", "unresolved name"
+    if isinstance(node, ast.JoinedStr):
+        tmpl, slots = "", []
+        for p in node.values:
+            if isinstance(p, ast.Constant):
+                tmpl += str(p.value)
+            else:
+                inner = p.value if isinstance(p, ast.FormattedValue) else p
+                nm = inner.id if isinstance(inner, ast.Name) else "expr"
+                tmpl += "{" + nm + "}"; slots.append(nm)
+        return {"template": tmpl, "slots": slots}, "L2", "template with runtime slots — not rendered"
+    if isinstance(node, ast.Call):
+        fn = cname(node.func) or "?"
+        return f"<runtime:{fn}>", "L3", f"runtime via {fn}() — confirm against telemetry"
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [resolve(e, mod)[0] for e in node.elts], "L1", None
+    return f"<{type(node).__name__}>", "L3", "unhandled expression"
+
+
+def prov(tier, src, gap=None):
+    d = {"tier": tier, "value_source": src}
+    if gap: d["gap_note"] = gap
+    return d
+
+
+# ================================================= STRATEGY: agent discovery
+def agents_constructor_call(mods, sec):
+    ctors = set(sec["constructors"])
+    childk, toolk = set(sec.get("child_keywords", [])), set(sec.get("tool_keywords", []))
+    fmap = sec.get("field_map", {})
+    out = []
+    for m in mods:
+        for stmt in ast.walk(m.tree):
+            tgt = val = None
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                tgt, val = stmt.targets[0].id, stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                tgt, val = stmt.target.id, stmt.value
+            if not (tgt and isinstance(val, ast.Call) and cname(val.func) in ctors):
+                continue
+            a = {"name": tgt, "constructor": cname(val.func),
+                 "location": f"{m.rel}:{stmt.lineno}", "fields": {}, "children": [], "tools": [],
+                 "_prov": {}}
+            # positional model arg (Vertex: GenerativeModel("gemini-1.5-pro", ...))
+            mpos = sec.get("model_positional")
+            if mpos is not None and len(val.args) > mpos:
+                v, tier, gap = resolve(val.args[mpos], m)
+                a["fields"]["model_primary"] = v
+                a["_prov"]["model_primary"] = prov(tier, f"{m.rel}:{stmt.lineno}", gap)
+            for kw in val.keywords:
+                if kw.arg in childk:
+                    a["children"] = [e.id for e in getattr(kw.value, "elts", []) if isinstance(e, ast.Name)]
+                elif kw.arg in toolk:
+                    a["tools"] = [e.id for e in getattr(kw.value, "elts", []) if isinstance(e, ast.Name)]
+                else:
+                    canon = fmap.get(kw.arg, kw.arg)
+                    v, tier, gap = resolve(kw.value, m)
+                    a["fields"][canon] = v
+                    a["_prov"][canon] = prov(tier, f"{m.rel}:{kw.lineno}", gap)
+            out.append(a)
+    return out, [], None
+
+
+def agents_prompt_constant(mods, sec):
+    contains = sec.get("name_contains", "PROMPT")
+    field = sec.get("field", "system_prompt_ref")
+    out = []
+    for m in mods:
+        for node in m.tree.body:
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) \
+               and isinstance(node.value.value, str):
+                for t in node.targets:
+                    if isinstance(t, ast.Name) and t.id.isupper() and contains in t.id:
+                        txt = node.value.value
+                        out.append({
+                            "name": t.id, "constructor": "prompt_constant",
+                            "location": f"{m.rel}:{node.lineno}",
+                            "fields": {field: {"value": txt[:70].replace(chr(10), " ") + "…",
+                                               "length_chars": len(txt)}},
+                            "children": [], "tools": [],
+                            "_prov": {field: prov("L1", f"{m.rel}:{node.lineno}")}})
+    return out, [], None
+
+
+def agents_builder(mods, sec):
+    ctors = set(sec["constructors"])
+    calls = sec.get("builder_calls", {})
+    graph_vars, fields_by_var = set(), {}
+    # find the StateGraph(...) construction to capture fields + var name
+    agents = []
+    for m in mods:
+        for stmt in ast.walk(m.tree):
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                tgt = stmt.targets[0].id if isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Name) \
+                      else (stmt.target.id if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) else None)
+                val = stmt.value
+                if tgt and isinstance(val, ast.Call) and cname(val.func) in ctors:
+                    graph_vars.add(tgt)
+                    a = {"name": tgt, "constructor": cname(val.func),
+                         "location": f"{m.rel}:{stmt.lineno}", "fields": {}, "children": [], "tools": [], "_prov": {}}
+                    for kw in val.keywords:
+                        canon = sec.get("field_map", {}).get(kw.arg, kw.arg)
+                        v, tier, gap = resolve(kw.value, m)
+                        a["fields"][canon] = v
+                        a["_prov"][canon] = prov(tier, f"{m.rel}:{kw.lineno}", gap)
+                    agents.append(a)
+    # walk builder calls -> graph nodes/edges/entry
+    gnodes, edges, entry = [], [], None
+    for m in mods:
+        for c in ast.walk(m.tree):
+            if not isinstance(c, ast.Call): continue
+            meth = cname(c.func)
+            if meth not in calls: continue
+            if isinstance(c.func, ast.Attribute) and isinstance(c.func.value, ast.Name) \
+               and c.func.value.id not in graph_vars:
+                continue
+            role = calls[meth]["role"]
+            lit = [a.value for a in c.args if isinstance(a, ast.Constant)]
+            if role == "node" and lit: gnodes.append(lit[0])
+            elif role == "edge" and len(lit) >= 2:
+                edges.append({"from": lit[0], "to": lit[1], "confidence": "static_certain"})
+            elif role == "conditional_edge" and lit:
+                for t in _router_targets(m, c):
+                    edges.append({"from": lit[0], "to": t, "confidence": "static_possible"})
+            elif role == "entry" and lit: entry = lit[0]
+    for n in gnodes:
+        agents.append({"name": n, "constructor": "graph_node", "location": "-",
+                       "fields": {}, "children": [], "tools": [], "_prov": {}})
+    return agents, edges, entry
+
+
+def _router_targets(mod, call):
+    fname = next((a.id for a in call.args[1:] if isinstance(a, ast.Name)), None)
+    if not fname: return []
+    for n in ast.walk(mod.tree):
+        if isinstance(n, ast.FunctionDef) and n.name == fname:
+            return [r.value.value for r in ast.walk(n)
+                    if isinstance(r, ast.Return) and isinstance(r.value, ast.Constant)]
+    return []
+
+
+AGENT_STRATEGIES = {"constructor_call": agents_constructor_call,
+                    "prompt_constant": agents_prompt_constant,
+                    "builder": agents_builder}
+
+
+# ================================================= STRATEGY: model discovery
+def model_from_agent_fields(mods, sec, agents):
+    for a in agents:
+        if "model_primary" in a["fields"]:
+            return {"model_primary": {"value": a["fields"]["model_primary"],
+                                      **a["_prov"].get("model_primary", {})}}
+    return {}
+
+
+def model_function_default(mods, sec, agents):
+    funcs = set(sec["functions"]); pmap = sec["params"]; out = {}
+    for m in mods:
+        for fn in ast.walk(m.tree):
+            if isinstance(fn, ast.FunctionDef) and fn.name in funcs:
+                defaults = fn.args.defaults
+                pos = fn.args.args[-len(defaults):] if defaults else []
+                for a, d in zip(pos, defaults):
+                    if a.arg in pmap and isinstance(d, ast.Constant):
+                        canon = pmap[a.arg]
+                        gap = "default parameter — confirm production override via telemetry" \
+                              if canon == "model_primary" else None
+                        out[canon] = {"value": d.value, **prov("L2", f"{m.rel}:{fn.lineno} (default arg)", gap)}
+    return out
+
+
+MODEL_STRATEGIES = {"from_agent_fields": model_from_agent_fields,
+                    "function_default": model_function_default}
+
+
+# ================================================= STRATEGY: tool discovery
+def tools_keyword_list(mods, sec, agents, prof):
+    names = {t for a in agents for t in a["tools"]}
+    return _build_tools(mods, names, prof, handler_of={})
+
+
+def tools_decorator_or_keyword(mods, sec, agents, prof):
+    names = {t for a in agents for t in a["tools"]}
+    decos = set(sec.get("decorators", []))
+    for m in mods:
+        for fn in ast.walk(m.tree):
+            if isinstance(fn, ast.FunctionDef):
+                for d in fn.decorator_list:
+                    if (cname(d) or getattr(d, "id", None)) in decos:
+                        names.add(fn.name)
+    for pat in sec.get("exclude_name_patterns", []):
+        names = {n for n in names if not fnmatch.fnmatch(n, pat)}
+    return _build_tools(mods, names, prof, handler_of={})
+
+
+def tools_dispatch_dict(mods, sec, agents, prof):
+    dict_names = set(sec["dict_names"]); handler_of = {}; reg = {}
+    for m in mods:
+        for node in ast.walk(m.tree):
+            tgt = val = None
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                tgt, val = node.targets[0].id, node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                tgt, val = node.target.id, node.value      # DISPATCH: dict[...] = {...}
+            if tgt in dict_names and isinstance(val, ast.Dict):
+                for k, v in zip(val.keys, val.values):
+                    if isinstance(k, ast.Constant):
+                        handler_of[k.value] = cname(v) or "?"
+                        reg[k.value] = f"{m.rel}:{node.lineno}"
+    return _build_tools(mods, set(handler_of), prof, handler_of, reg)
+
+
+def tools_function_declaration(mods, sec, agents, prof):
+    """Vertex: tools are FunctionDeclaration(name=..., parameters=...) constructions,
+    usually nested inside Tool(function_declarations=[...])."""
+    decl_ctor = sec.get("declaration_ctor", "FunctionDeclaration")
+    handler_of, schemas_inline, reg = {}, {}, {}
+    for m in mods:
+        for node in ast.walk(m.tree):
+            if isinstance(node, ast.Call) and cname(node.func) == decl_ctor:
+                name = params = None
+                for kw in node.keywords:
+                    if kw.arg == "name" and isinstance(kw.value, ast.Constant):
+                        name = kw.value.value
+                    if kw.arg == "parameters":
+                        params = _json_schema_props(kw.value)
+                if name:
+                    handler_of[name] = name          # impl fn usually shares the tool name
+                    schemas_inline[name] = params or {}
+                    reg[name] = f"{m.rel}:{node.lineno}"
+    tools = _build_tools(mods, set(handler_of), prof, handler_of, reg)
+    # prefer the schema declared inline in the FunctionDeclaration
+    for t in tools:
+        if schemas_inline.get(t["name"]):
+            t["schema"] = {"type": "object", "properties": schemas_inline[t["name"]]}
+    return tools
+
+
+def _json_schema_props(node):
+    """Read a literal {'type':'object','properties':{...}} dict node into props."""
+    if not isinstance(node, ast.Dict):
+        return {}
+    for k, v in zip(node.keys, node.values):
+        if isinstance(k, ast.Constant) and k.value == "properties" and isinstance(v, ast.Dict):
+            out = {}
+            for pk, pv in zip(v.keys, v.values):
+                if isinstance(pk, ast.Constant):
+                    typ = "string"
+                    if isinstance(pv, ast.Dict):
+                        for tk, tv in zip(pv.keys, pv.values):
+                            if isinstance(tk, ast.Constant) and tk.value == "type" and isinstance(tv, ast.Constant):
+                                typ = tv.value
+                    out[pk.value] = {"type": typ}
+            return out
+    return {}
+
+
+TOOL_STRATEGIES = {"keyword_list": tools_keyword_list,
+                   "decorator_or_keyword": tools_decorator_or_keyword,
+                   "dispatch_dict": tools_dispatch_dict,
+                   "function_declaration": tools_function_declaration}
+
+
+# ================================================= STRATEGY: schema discovery
+def _schemas_from_signature(mods, names):
+    out = {}
+    for m in mods:
+        for fn in ast.walk(m.tree):
+            if isinstance(fn, ast.FunctionDef) and fn.name in names:
+                props = {}
+                for a in fn.args.args:
+                    t = "string"
+                    if isinstance(a.annotation, ast.Name):
+                        t = {"str":"string","int":"integer","float":"number","bool":"boolean"}.get(a.annotation.id,"string")
+                    if a.arg not in ("self", "services", "input_dict", "ctx"):
+                        props[a.arg] = {"type": t}
+                out[fn.name] = props
+    return out
+
+
+def _schemas_pydantic(mods, suffix):
+    out = {}
+    for m in mods:
+        for cls in ast.walk(m.tree):
+            if isinstance(cls, ast.ClassDef) and cls.name.endswith(suffix):
+                props = {}
+                for stmt in cls.body:
+                    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                        typ = getattr(stmt.annotation, "id", "string")
+                        props[stmt.target.id] = {"type": {"str":"string","float":"number",
+                                                          "int":"integer","bool":"boolean"}.get(typ,"string")}
+                base = cls.name[:-len(suffix)]
+                snake = "".join("_"+c.lower() if c.isupper() else c for c in base).lstrip("_")
+                out[snake] = props
+    return out
+
+
+# ================================================= STRATEGY: permission
+def _write_signals(fn, mods, hop_into):
+    P = SHARED["permission_signals"]; seen = set()
+    def scan(f):
+        for n in ast.walk(f):
+            if isinstance(n, ast.Call):
+                seen.add((cname(n.func) or "").lower())
+    scan(fn)
+    for called in list(seen):
+        if any(called.startswith(h) for h in hop_into):
+            hf = _find_fn(mods, called)
+            if hf: scan(hf)
+    writes = [c for c in seen if any(c.startswith(x) for x in P["write_method_prefixes"])]
+    http = [c for c in seen if c in P["write_http_verbs"]]
+    return writes, http, seen
+
+
+def _find_fn(mods, name):
+    for m in mods:
+        for fn in ast.walk(m.tree):
+            if isinstance(fn, ast.FunctionDef) and fn.name == name:
+                return fn
+    return None
+
+
+def classify_permission(tool, mods, prof, handler_of):
+    P = SHARED["permission_signals"]
+    strat = prof["permission"]["strategy"]
+    hop = prof["permission"].get("hop_into", [])
+    target = handler_of.get(tool, tool) if strat == "handler_walk" else tool
+    fn = _find_fn(mods, target) or _find_fn(mods, f"handle_{tool}")
+    ev = []
+    # name signal
+    if any(tool.startswith(x.rstrip("_")+"_") or tool.startswith(x) for x in P["write_method_prefixes"]):
+        ev.append(f"name '{tool}' implies mutation")
+    if any(tool.startswith(x) for x in P["read_method_prefixes"]):
+        ev.append(f"name '{tool}' implies read")
+    if fn:
+        writes, http, _ = _write_signals(fn, mods, hop)
+        if writes: ev.append("mutating call: " + ", ".join(sorted(set(writes))))
+        if http: ev.append("HTTP write: " + ", ".join(sorted(set(http))))
+        if writes or http:
+            return "write", "; ".join(ev)
+    if any("read" in e for e in ev) and not any("mutat" in e or "HTTP" in e for e in ev):
+        return "read_unverified", "; ".join(ev) + " — no mutating call; needs human verification"
+    return P["unknown_defaults_to"], "; ".join(ev) + " — no clear signal, defaulting to write"
+
+
+def _build_tools(mods, names, prof, handler_of, reg=None):
+    reg = reg or {}
+    schema_strat = prof["schemas"]["strategy"]
+    schemas = _schemas_pydantic(mods, prof["schemas"].get("suffix", "Input")) if schema_strat == "pydantic_input" \
+              else _schemas_from_signature(mods, {handler_of.get(n, n) for n in names} | names)
+    out = []
+    for name in sorted(names):
+        perm, ev = classify_permission(name, mods, prof, handler_of)
+        props = schemas.get(name, {})
+        out.append({"name": name, "tool_permission": perm, "verified_flag": False,
+                    "permission_evidence": ev, "handler": handler_of.get(name),
+                    "schema": {"type": "object", "properties": props},
+                    "registered_at": reg.get(name)})
+    return out
+
+
+# ======================================================================= detect
+def detect(mods, profiles):
+    scores = {}
+    for name, prof in profiles.items():
+        if name.startswith("_"): continue
+        idf = prof["identify"]; hits = []
+        for m in mods:
+            for ln in m.import_lines:
+                if any(ln.startswith(s) for s in idf.get("import_signatures", [])):
+                    hits.append(f"import {ln}")
+        markers = idf.get("structure_markers", [])
+        if markers:
+            src_names = set()
+            for m in mods:
+                for n in ast.walk(m.tree):
+                    if isinstance(n, ast.FunctionDef): src_names.add(n.name)
+                    if isinstance(n, (ast.Assign, ast.AnnAssign)):
+                        tgt = (n.targets[0] if isinstance(n, ast.Assign) else n.target)
+                        if isinstance(tgt, ast.Name): src_names.add(tgt.id)
+            for mk in markers:
+                if mk in src_names: hits.append(f"marker {mk}")
+        if hits: scores[name] = hits
+    if not scores: return None, []
+    best = max(scores, key=lambda k: len(scores[k]))
+    return best, scores[best]
+
+
+# ======================================================================= run
+def run(root: Path, forced=None):
+    print(f"\n{'='*74}\nAST DISCOVERY ENGINE  ·  {root.name}\n{'='*74}")
+    mods = parse_repo(root)
+    print(f"[1] parsed {len(mods)} source modules (deps/tests excluded, none executed)")
+    if len(mods) > 400:
+        print("    ! that is a lot of files — is this one repo, or a parent folder?")
+
+    fw, ev = (forced, ["forced"]) if forced else detect(mods, PROFILES)
+    if not fw:
+        print("[2] framework: UNKNOWN — no profile matches. Write one in profiles.json."); return
+    prof = PROFILES[fw]
+    print(f"[2] framework: {fw}   ({', '.join(ev[:3])})")
+
+    agents, edges, gentry = AGENT_STRATEGIES[prof["agents"]["strategy"]](mods, prof["agents"])
+    print(f"[3] agents: {len(agents)}  (strategy: {prof['agents']['strategy']})")
+    for a in agents[:8]:
+        print(f"      {a['name']:<26} {a['constructor']:<16} {a['location']}")
+
+    model = MODEL_STRATEGIES[prof["model"]["strategy"]](mods, prof["model"], agents)
+    print(f"[4] model: {model.get('model_primary',{}).get('value','—')} "
+          f"[{model.get('model_primary',{}).get('tier','?')}]")
+
+    tools = TOOL_STRATEGIES[prof["tools"]["strategy"]](mods, prof["tools"], agents, prof)
+    print(f"[5] tools: {len(tools)}  (strategy: {prof['tools']['strategy']})")
+    for t in tools:
+        flag = "!!" if t["tool_permission"] == "write" else "??"
+        print(f"      {flag} {t['name']:<20} {t['tool_permission']:<16} {t['permission_evidence'][:60]}")
+
+    # orchestration
+    coord_key = prof.get("entry_point", {}).get("coordinator_name_contains")
+    if coord_key:
+        entry = next((a["name"] for a in agents if coord_key in a["name"]), None)
+        subs = [a["name"] for a in agents if a["name"] != entry]
+    else:
+        indeg = {a["name"]: 0 for a in agents}
+        for a in agents:
+            for c in a["children"]:
+                if c in indeg: indeg[c] += 1
+        roots = [a["name"] for a in agents if indeg[a["name"]] == 0]
+        entry = gentry or (roots[0] if roots else None)
+        subs = [a["name"] for a in agents if a["name"] != entry]
+    otype = "coordinator" if len(agents) > 1 else "single"
+    print(f"[6] orchestration: {otype}  entry={entry}  sub_agents={len(subs)}")
+
+    writes = [t["name"] for t in tools if t["tool_permission"] == "write"]
+    unver = [t["name"] for t in tools]
+    print(f"[7] build-blockers: {len(unver)} unverified permissions, {len(writes)} write tools")
+
+    doc = {"source_framework": fw,
+           "orchestration": {"orchestration_type": otype, "entry_point": entry, "sub_agents": subs},
+           "agents": [{"name": a["name"], "location": a["location"],
+                       "fields": a["fields"], "children": a["children"], "tools": a["tools"]} for a in agents],
+           "model": model,
+           "tools": tools,
+           "graph": {"edges": edges},
+           "provenance": {f"agents.{a['name']}.{k}": v for a in agents for k, v in a["_prov"].items()},
+           "build_blockers": {"unverified_permissions": unver, "write_tools": writes}}
+    out = root.parent / f"canonical_{fw}.json"
+    out.write_text(json.dumps(doc, indent=2, default=str))
+    print(f"[8] -> {out.name}\n")
+    return doc
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if not args:
+        print("usage: python engine.py <repo_path> [--profile NAME]"); sys.exit(1)
+    root = Path(args[0])
+    forced = args[args.index("--profile")+1] if "--profile" in args else None
+    run(root, forced)
+
+
+# ===================================================== library entry point
+def discover(root: "Path", forced=None) -> dict:
+    """Deterministic discovery. Returns the canonical draft dict. No prints, no file write."""
+    from pathlib import Path as _P
+    root = _P(root)
+    mods = parse_repo(root)
+    fw, ev = (forced, ["forced"]) if forced else detect(mods, PROFILES)
+    if not fw:
+        return {"source_framework": None, "detection": "unknown",
+                "agents": [], "tools": [], "model": {}, "graph": {"edges": []},
+                "orchestration": {}, "provenance": {},
+                "build_blockers": {"unverified_permissions": [], "write_tools": []},
+                "module_count": len(mods)}
+    prof = PROFILES[fw]
+    agents, edges, gentry = AGENT_STRATEGIES[prof["agents"]["strategy"]](mods, prof["agents"])
+    model = MODEL_STRATEGIES[prof["model"]["strategy"]](mods, prof["model"], agents)
+    tools = TOOL_STRATEGIES[prof["tools"]["strategy"]](mods, prof["tools"], agents, prof)
+
+    coord_key = prof.get("entry_point", {}).get("coordinator_name_contains")
+    if coord_key:
+        entry = next((a["name"] for a in agents if coord_key in a["name"]), None)
+    else:
+        indeg = {a["name"]: 0 for a in agents}
+        for a in agents:
+            for c in a["children"]:
+                if c in indeg: indeg[c] += 1
+        roots = [a["name"] for a in agents if indeg[a["name"]] == 0]
+        entry = gentry or (roots[0] if roots else None)
+    subs = [a["name"] for a in agents if a["name"] != entry]
+    otype = "coordinator" if len(agents) > 1 else "single"
+
+    # root ambiguity signal for the agent to reason about
+    if coord_key:
+        root_candidates = [a["name"] for a in agents if coord_key in a["name"]]
+    else:
+        root_candidates = roots if not gentry else [gentry]
+
+    writes = [t["name"] for t in tools if t["tool_permission"] == "write"]
+    unver = [t["name"] for t in tools]
+    return {
+        "source_framework": fw, "detection_evidence": ev[:4],
+        "orchestration": {"orchestration_type": otype, "entry_point": entry,
+                          "entry_point_candidates": root_candidates, "sub_agents": subs},
+        "agents": [{"name": a["name"], "location": a["location"], "fields": a["fields"],
+                    "children": a["children"], "tools": a["tools"]} for a in agents],
+        "model": model, "tools": tools, "graph": {"edges": edges},
+        "provenance": {f"agents.{a['name']}.{k}": v for a in agents for k, v in a["_prov"].items()},
+        "build_blockers": {"unverified_permissions": unver, "write_tools": writes},
+        "module_count": len(mods),
+    }

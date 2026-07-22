@@ -1,0 +1,129 @@
+{
+  "_comment": "Each profile selects DISCOVERY STRATEGIES the engine implements, and supplies their parameters. The engine holds no framework knowledge — adding a framework means adding a profile here.",
+
+  "_shared": {
+    "permission_signals": {
+      "write_http_verbs": ["post", "put", "patch", "delete"],
+      "write_sql_keywords": ["insert", "update", "delete", "merge", "drop", "alter", "truncate"],
+      "write_method_prefixes": ["create_", "update_", "delete_", "send_", "submit_", "execute_",
+                                "write_", "post_", "remove_", "close_", "cancel_", "approve_",
+                                "publish_", "deploy_", "insert_", "save_", "commit_", "process_",
+                                "add_", "record_", "log"],
+      "read_method_prefixes": ["get_", "list_", "fetch_", "read_", "query_", "search_", "find_",
+                               "lookup_", "describe_", "retrieve_", "check_"],
+      "state_append_markers": ["append", "add", "insert"],
+      "unknown_defaults_to": "write"
+    },
+    "blocking_fields": ["system_prompt_ref", "model_primary", "tool_permission"]
+  },
+
+  "adk": {
+    "identify": { "import_signatures": ["google.adk", "google.genai.adk"], "structure_markers": [] },
+    "agents": {
+      "strategy": "constructor_call",
+      "constructors": ["Agent", "LlmAgent", "SequentialAgent", "ParallelAgent", "LoopAgent"],
+      "child_keywords": ["sub_agents"],
+      "tool_keywords": ["tools"],
+      "field_map": { "name": "agent_name", "model": "model_primary",
+                     "instruction": "system_prompt_ref", "temperature": "temperature",
+                     "max_output_tokens": "max_output_tokens" }
+    },
+    "model":  { "strategy": "from_agent_fields" },
+    "tools":  { "strategy": "keyword_list" },
+    "schemas":{ "strategy": "from_signature" },
+    "permission": { "strategy": "function_walk" },
+    "entry_point": { "conventional_var_names": ["root_agent", "agent", "main_agent"],
+                     "conventional_files": ["agent.py", "main.py", "app.py"] },
+    "orchestration": { "coordinator_when": "has_children" }
+  },
+
+  "langgraph": {
+    "identify": { "import_signatures": ["langgraph", "langchain_core", "langchain."], "structure_markers": [] },
+    "agents": {
+      "strategy": "builder",
+      "constructors": ["StateGraph", "MessageGraph"],
+      "builder_calls": {
+        "add_node": { "role": "node", "name_arg": 0 },
+        "add_edge": { "role": "edge", "from_arg": 0, "to_arg": 1 },
+        "add_conditional_edges": { "role": "conditional_edge", "from_arg": 0, "router_arg": 1 },
+        "set_entry_point": { "role": "entry", "name_arg": 0 }
+      },
+      "tool_keywords": ["tools"],
+      "field_map": { "model": "model_primary", "state_schema": "message_task_format",
+                     "interrupt_before": "hitl_gate_placement" }
+    },
+    "model":  { "strategy": "from_agent_fields" },
+    "tools":  { "strategy": "decorator_or_keyword", "decorators": ["tool"],
+                "exclude_name_patterns": ["*_node", "route*", "_*"] },
+    "schemas":{ "strategy": "from_signature" },
+    "permission": { "strategy": "function_walk" },
+    "entry_point": { "conventional_var_names": ["graph", "workflow", "app"],
+                     "conventional_files": ["graph.py", "agent.py", "main.py"] },
+    "orchestration": { "coordinator_when": "has_children" }
+  },
+
+  "crewai": {
+    "identify": { "import_signatures": ["crewai"], "structure_markers": [] },
+    "agents": {
+      "strategy": "constructor_call",
+      "constructors": ["Agent", "Crew", "Task"],
+      "child_keywords": ["agents", "tasks"],
+      "tool_keywords": ["tools"],
+      "field_map": { "role": "persona_role", "goal": "system_prompt_ref",
+                     "llm": "model_primary", "process": "orchestration_type" }
+    },
+    "model":  { "strategy": "from_agent_fields" },
+    "tools":  { "strategy": "keyword_list" },
+    "schemas":{ "strategy": "from_signature" },
+    "permission": { "strategy": "function_walk" },
+    "entry_point": { "conventional_var_names": ["crew", "main_crew"],
+                     "conventional_files": ["crew.py", "main.py"] },
+    "orchestration": { "coordinator_when": "has_children" }
+  },
+
+  "vertex-sdk": {
+    "_comment": "Raw Vertex AI SDK custom loop. Agent = GenerativeModel(...) with a POSITIONAL model string; tools = FunctionDeclaration(name=...) inside Tool(function_declarations=[...]); impl functions dispatched by name.",
+    "identify": { "import_signatures": ["vertexai", "google.cloud.aiplatform", "google.genai"],
+                  "structure_markers": ["GenerativeModel", "FunctionDeclaration"] },
+    "agents": {
+      "strategy": "constructor_call",
+      "constructors": ["GenerativeModel"],
+      "model_positional": 0,
+      "child_keywords": [],
+      "tool_keywords": [],
+      "field_map": { "system_instruction": "system_prompt_ref",
+                     "generation_config": "_generation" }
+    },
+    "model":  { "strategy": "from_agent_fields" },
+    "tools":  { "strategy": "function_declaration", "declaration_ctor": "FunctionDeclaration" },
+    "schemas":{ "strategy": "from_signature" },
+    "permission": { "strategy": "handler_walk", "hop_into": ["handle_"] },
+    "entry_point": { "conventional_var_names": ["agent", "root_agent", "support_agent"],
+                     "conventional_files": ["agent.py", "main.py", "app.py"] },
+    "orchestration": { "coordinator_when": "has_children" }
+  },
+
+  "custom-loop": {
+    "_comment": "No framework. Agents are prompt constants; model is a function default; tools are a dispatch dict; schemas are Pydantic Input classes. This is the profile derived from the CCA customer-support repo.",
+    "identify": { "import_signatures": [], "structure_markers": ["run_agent_loop", "DISPATCH"] },
+    "agents": {
+      "strategy": "prompt_constant",
+      "name_contains": "PROMPT",
+      "field": "system_prompt_ref"
+    },
+    "model": {
+      "strategy": "function_default",
+      "functions": ["run_agent_loop", "coordinate"],
+      "params": { "model": "model_primary", "max_tokens": "max_tokens",
+                  "temperature": "temperature", "max_iterations": "max_iterations" }
+    },
+    "tools": {
+      "strategy": "dispatch_dict",
+      "dict_names": ["DISPATCH", "TOOL_HANDLERS", "HANDLERS"]
+    },
+    "schemas": { "strategy": "pydantic_input", "suffix": "Input" },
+    "permission": { "strategy": "handler_walk", "hop_into": ["commit_", "propose_", "handle_"] },
+    "entry_point": { "coordinator_name_contains": "COORDINATOR" },
+    "orchestration": { "coordinator_when": "coordinator_marker" }
+  }
+}
