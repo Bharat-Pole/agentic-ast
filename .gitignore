@@ -5,6 +5,9 @@ config.py
 __pycache__/
 *.pyc
 
+# Golden snapshots contain corpus-derived strings — keep local
+tests_golden/
+
 # Generated specs / local test output
 spec.json
 spec_mock.json
@@ -15,3 +18,4 @@ hra_spec.json
 Hub_Spoke_repo/
 northwind-support-agent/
 HR_NLP/
+PLANNING_BRIEF.md
