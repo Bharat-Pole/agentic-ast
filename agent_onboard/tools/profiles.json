@@ -22,6 +22,44 @@
     "blocking_fields": ["system_prompt_ref", "model_primary", "tool_permission"]
   },
 
+  "_generic": {
+    "_comment": "Fallback heuristic sweep used when NO profile matches (underscore prefix = detect() skips it; discover()/run() invoke it explicitly). All evidence is reduced-confidence and the output carries generic_mode=true. Only tunables live here; the sweep strategies are engine-level and framework-agnostic.",
+    "identify": { "import_signatures": [], "structure_markers": [] },
+    "agents": {
+      "strategy": "generic_sweep",
+      "sdk_signatures": [
+        { "import_prefixes": ["openai"], "constructors": ["OpenAI", "AsyncOpenAI", "AzureOpenAI"] },
+        { "import_prefixes": ["anthropic"], "constructors": ["Anthropic", "AsyncAnthropic"] },
+        { "import_prefixes": ["google.genai", "google.generativeai", "vertexai"],
+          "constructors": ["GenerativeModel", "Client"] },
+        { "import_prefixes": ["litellm"], "constructors": ["completion", "Router"] },
+        { "import_prefixes": ["mistralai"], "constructors": ["Mistral", "MistralClient"] },
+        { "import_prefixes": ["cohere"], "constructors": ["Client", "ClientV2"] },
+        { "import_prefixes": ["groq"], "constructors": ["Groq"] },
+        { "import_prefixes": ["ollama"], "constructors": ["Client"] },
+        { "import_prefixes": ["boto3"], "constructors": ["client"] },
+        { "import_prefixes": ["azure.ai"], "constructors": ["ChatCompletionsClient"] }
+      ],
+      "constructor_name_patterns": ["*Agent", "*Assistant"],
+      "min_prompt_chars": 200
+    },
+    "model": {
+      "strategy": "generic_model",
+      "model_keywords": ["model", "model_name", "model_id", "deployment", "deployment_name", "engine", "id"],
+      "value_prefixes": ["gpt-", "gemini", "claude", "llama", "mistral", "command", "o1", "o3", "grok", "deepseek"]
+    },
+    "tools": {
+      "strategy": "generic_sweep",
+      "tool_decorators": ["tool", "function_tool", "tool_call"],
+      "min_collection_size": 2
+    },
+    "schemas": { "strategy": "from_signature" },
+    "permission": { "strategy": "function_walk" },
+    "entry_point": { "conventional_var_names": ["agent", "app"],
+                     "conventional_files": ["main.py", "app.py", "agent.py", "run.py"] },
+    "orchestration": { "coordinator_when": "has_children" }
+  },
+
   "adk": {
     "identify": { "import_signatures": ["google.adk", "google.genai.adk"], "structure_markers": [] },
     "agents": {

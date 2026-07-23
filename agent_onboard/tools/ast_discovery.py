@@ -431,10 +431,64 @@ def agents_decorated_class(mods, sec):
     return out, [], None
 
 
+def agents_generic_sweep(mods, sec):
+    """No-profile fallback: assigned calls to known LLM-SDK constructors
+    (guarded by the paired SDK import actually appearing in that module) or to
+    agent-looking constructor names (*Agent), plus large ALL_CAPS prompt
+    constants. All emitted evidence is tagged generic_sweep (reduced confidence)."""
+    fmap = {"model": "model_primary", "model_name": "model_primary", "id": "model_primary",
+            "instruction": "system_prompt_ref", "instructions": "system_prompt_ref",
+            "system": "system_prompt_ref", "system_prompt": "system_prompt_ref",
+            "system_instruction": "system_prompt_ref", "name": "agent_name"}
+    pats = sec.get("constructor_name_patterns", [])
+    out = []
+    for m in mods:
+        active_ctors = set()
+        for sig in sec.get("sdk_signatures", []):
+            if any(ln.startswith(p) for ln in m.import_lines for p in sig["import_prefixes"]):
+                active_ctors |= set(sig["constructors"])
+        for stmt in ast.walk(m.tree):
+            tgt = val = None
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
+                    and isinstance(stmt.targets[0], ast.Name):
+                tgt, val = stmt.targets[0].id, stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                tgt, val = stmt.target.id, stmt.value
+            if not (tgt and isinstance(val, ast.Call)):
+                continue
+            cn = cname(val.func)
+            if not cn or (cn not in active_ctors
+                          and not any(fnmatch.fnmatch(cn, p) for p in pats)):
+                continue
+            a = {"name": tgt, "constructor": cn, "location": f"{m.rel}:{stmt.lineno}",
+                 "fields": {}, "children": [], "tools": [], "_prov": {},
+                 "discovery_confidence": "generic_sweep"}
+            for kw in val.keywords:
+                if kw.arg == "tools":
+                    a["tools"], unres = _name_list(kw.value, m)
+                    if unres:
+                        a["fields"]["tools_unresolved"] = unres
+                    continue
+                canon = fmap.get(kw.arg, kw.arg)
+                v, tier, gap = resolve(kw.value, m)
+                a["fields"][canon] = v
+                a["_prov"][canon] = prov(tier, f"{m.rel}:{kw.lineno}", gap)
+            out.append(a)
+    # large ALL_CAPS string constants read as prompt-defined agents
+    prompts, _, _ = agents_prompt_constant(mods, {"name_contains": "", "field": "system_prompt_ref"})
+    minlen = sec.get("min_prompt_chars", 200)
+    for p in prompts:
+        if p["fields"]["system_prompt_ref"]["length_chars"] >= minlen:
+            p["discovery_confidence"] = "generic_sweep"
+            out.append(p)
+    return out, [], None
+
+
 AGENT_STRATEGIES = {"constructor_call": agents_constructor_call,
                     "prompt_constant": agents_prompt_constant,
                     "builder": agents_builder,
-                    "decorated_class": agents_decorated_class}
+                    "decorated_class": agents_decorated_class,
+                    "generic_sweep": agents_generic_sweep}
 
 
 # ================================================= STRATEGY: model discovery
@@ -479,9 +533,32 @@ def model_constructor_keyword(mods, sec, agents):
     return out
 
 
+def model_generic(mods, sec, agents):
+    """Agent fields first; else sweep any call keyword that names a model and
+    whose resolved value looks like a model id (known family prefix)."""
+    out = model_from_agent_fields(mods, sec, agents)
+    if out:
+        return out
+    kws = set(sec.get("model_keywords", []))
+    prefixes = tuple(sec.get("value_prefixes", []))
+    for m in mods:
+        for node in ast.walk(m.tree):
+            if not isinstance(node, ast.Call):
+                continue
+            for kw in node.keywords:
+                if kw.arg in kws:
+                    v, tier, gap = resolve(kw.value, m)
+                    if isinstance(v, str) and v.lower().startswith(prefixes):
+                        return {"model_primary": {"value": v,
+                                **prov(tier, f"{m.rel}:{kw.lineno}",
+                                       (gap + "; " if gap else "") + "generic sweep — verify")}}
+    return {}
+
+
 MODEL_STRATEGIES = {"from_agent_fields": model_from_agent_fields,
                     "function_default": model_function_default,
-                    "constructor_keyword": model_constructor_keyword}
+                    "constructor_keyword": model_constructor_keyword,
+                    "generic_model": model_generic}
 
 
 # ================================================= STRATEGY: tool discovery
@@ -647,11 +724,45 @@ def tools_class_registration(mods, sec, agents, prof):
     return out
 
 
+def tools_generic_sweep(mods, sec, agents, prof):
+    """No-profile fallback: agents' tools lists, functions with tool-ish
+    decorators, and module collections holding >= min_collection_size
+    references to repo-defined functions (dispatch dicts / tool lists)."""
+    names = {t for a in agents for t in a["tools"]}
+    repo_fns = {fn.name for m in mods for fn in ast.walk(m.tree)
+                if isinstance(fn, ast.FunctionDef)}
+    decos = set(sec.get("tool_decorators", []))
+    minsize = sec.get("min_collection_size", 2)
+    for m in mods:
+        for fn in ast.walk(m.tree):
+            if isinstance(fn, ast.FunctionDef):
+                for d in fn.decorator_list:
+                    if (cname(d) or getattr(d, "id", None)) in decos:
+                        names.add(fn.name)
+        for node in ast.walk(m.tree):
+            val = None
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                    and isinstance(node.targets[0], ast.Name):
+                val = node.value
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                val = node.value
+            refs = []
+            if isinstance(val, (ast.List, ast.Tuple)):
+                refs = [e.id for e in val.elts if isinstance(e, ast.Name)]
+            elif isinstance(val, ast.Dict):
+                refs = [cname(v) for v in val.values if cname(v)]
+            fn_refs = [r for r in refs if r in repo_fns]
+            if len(fn_refs) >= minsize:
+                names |= set(fn_refs)
+    return _build_tools(mods, names, prof, handler_of={})
+
+
 TOOL_STRATEGIES = {"keyword_list": tools_keyword_list,
                    "decorator_or_keyword": tools_decorator_or_keyword,
                    "dispatch_dict": tools_dispatch_dict,
                    "function_declaration": tools_function_declaration,
-                   "class_registration": tools_class_registration}
+                   "class_registration": tools_class_registration,
+                   "generic_sweep": tools_generic_sweep}
 
 
 # ================================================= STRATEGY: schema discovery
@@ -754,29 +865,32 @@ def _build_tools(mods, names, prof, handler_of, reg=None):
 
 # ======================================================================= detect
 def detect(mods, profiles):
-    scores = {}
+    """Import signatures outweigh structure markers 3:1, and markers only count
+    at MODULE level — function-local variables that happen to share a marker
+    name (e.g. a local `tool_registry`) must not sway detection."""
+    src_names = set()
+    for m in mods:
+        for n in m.tree.body:
+            if isinstance(n, ast.FunctionDef):
+                src_names.add(n.name)
+            if isinstance(n, (ast.Assign, ast.AnnAssign)):
+                for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
+                    if isinstance(t, ast.Name):
+                        src_names.add(t.id)
+    scores, evidence = {}, {}
     for name, prof in profiles.items():
         if name.startswith("_"): continue
-        idf = prof["identify"]; hits = []
-        for m in mods:
-            for ln in m.import_lines:
-                if any(ln.startswith(s) for s in idf.get("import_signatures", [])):
-                    hits.append(f"import {ln}")
-        markers = idf.get("structure_markers", [])
-        if markers:
-            src_names = set()
-            for m in mods:
-                for n in ast.walk(m.tree):
-                    if isinstance(n, ast.FunctionDef): src_names.add(n.name)
-                    if isinstance(n, (ast.Assign, ast.AnnAssign)):
-                        tgt = (n.targets[0] if isinstance(n, ast.Assign) else n.target)
-                        if isinstance(tgt, ast.Name): src_names.add(tgt.id)
-            for mk in markers:
-                if mk in src_names: hits.append(f"marker {mk}")
-        if hits: scores[name] = hits
+        idf = prof["identify"]
+        imp_hits = [f"import {ln}" for m in mods for ln in m.import_lines
+                    if any(ln.startswith(s) for s in idf.get("import_signatures", []))]
+        mk_hits = [f"marker {mk}" for mk in idf.get("structure_markers", []) if mk in src_names]
+        if imp_hits or mk_hits:
+            scores[name] = (3 * len(imp_hits) + len(mk_hits), len(imp_hits))
+            evidence[name] = imp_hits + mk_hits
     if not scores: return None, []
-    best = max(scores, key=lambda k: len(scores[k]))
-    return best, scores[best]
+    # ties: more imports wins; residual ties fall to profiles.json insertion order
+    best = max(scores, key=lambda k: scores[k])
+    return best, evidence[best]
 
 
 # ======================================================================= run
@@ -789,9 +903,11 @@ def run(root: Path, forced=None):
 
     fw, ev = (forced, ["forced"]) if forced else detect(mods, PROFILES)
     if not fw:
-        print("[2] framework: UNKNOWN — no profile matches. Write one in profiles.json."); return
+        fw, ev = "_generic", ["no profile matched"]
+        print("[2] framework: GENERIC MODE — no profile matched; heuristic sweep, reduced confidence")
+    else:
+        print(f"[2] framework: {fw}   ({', '.join(ev[:3])})")
     prof = PROFILES[fw]
-    print(f"[2] framework: {fw}   ({', '.join(ev[:3])})")
 
     agents, edges, gentry = AGENT_STRATEGIES[prof["agents"]["strategy"]](mods, prof["agents"])
     print(f"[3] agents: {len(agents)}  (strategy: {prof['agents']['strategy']})")
@@ -859,12 +975,10 @@ def discover(root: "Path", forced=None) -> dict:
     root = _P(root)
     mods = parse_repo(root)
     fw, ev = (forced, ["forced"]) if forced else detect(mods, PROFILES)
+    generic = False
     if not fw:
-        return {"source_framework": None, "detection": "unknown",
-                "agents": [], "tools": [], "model": {}, "graph": {"edges": []},
-                "orchestration": {}, "provenance": {},
-                "build_blockers": {"unverified_permissions": [], "write_tools": []},
-                "module_count": len(mods)}
+        fw, generic = "_generic", True
+        ev = ["no profile matched — generic heuristic sweep at reduced confidence"]
     prof = PROFILES[fw]
     agents, edges, gentry = AGENT_STRATEGIES[prof["agents"]["strategy"]](mods, prof["agents"])
     model = MODEL_STRATEGIES[prof["model"]["strategy"]](mods, prof["model"], agents)
@@ -893,7 +1007,8 @@ def discover(root: "Path", forced=None) -> dict:
     writes = [t["name"] for t in tools if t["tool_permission"] == "write"]
     unver = [t["name"] for t in tools]
     return {
-        "source_framework": fw, "detection_evidence": ev[:4],
+        "source_framework": "generic" if generic else fw,
+        "generic_mode": generic, "detection_evidence": ev[:4],
         "orchestration": {"orchestration_type": otype, "entry_point": entry,
                           "entry_point_candidates": root_candidates, "sub_agents": subs},
         "agents": [{"name": a["name"], "location": a["location"], "fields": a["fields"],
