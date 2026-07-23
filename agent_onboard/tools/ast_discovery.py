@@ -22,7 +22,7 @@ Usage:
     python engine.py <repo_path> --profile adk   # force a profile
 """
 from __future__ import annotations
-import ast, json, sys, fnmatch
+import ast, json, re, sys, fnmatch
 from pathlib import Path
 
 HERE = Path(__file__).parent
@@ -775,11 +775,13 @@ def tools_class_registration(mods, sec, agents, prof):
                             t = {"str": "string", "int": "integer", "float": "number",
                                  "bool": "boolean"}.get(a_.annotation.id, "string")
                         props[a_.arg] = {"type": t}
-                    writes, http, _ = _write_signals(fn, mods, prof["permission"].get("hop_into", []))
+                    writes, http, sqls, _ = _write_signals(fn, mods, prof["permission"].get("hop_into", []))
                     if writes:
                         perm = "write"; ev.append("mutating call: " + ", ".join(sorted(set(writes))))
                     if http:
                         perm = "write"; ev.append("HTTP write: " + ", ".join(sorted(set(http))))
+                    if sqls:
+                        perm = "write"; ev.append("SQL write: " + ", ".join(sorted(sqls)))
         if perm is None:
             perm = P["unknown_defaults_to"]
             ev.append("no clear signal, defaulting to write")
@@ -866,12 +868,48 @@ def _schemas_pydantic(mods, suffix):
 
 
 # ================================================= STRATEGY: permission
+# follower tokens + how many tokens after the keyword they may appear
+# (SQL keeps them adjacent — INSERT INTO, DROP TABLE — except UPDATE <table> SET)
+_SQL_FOLLOWERS = {"insert": (("into", "values"), 1), "update": (("set",), 6),
+                  "delete": (("from",), 1), "merge": (("into",), 1),
+                  "drop": (("table", "index", "view", "database"), 1),
+                  "alter": (("table", "index", "view", "database"), 1),
+                  "truncate": (("table", "index", "view", "database"), 1)}
+
+
+def _sql_write_hit(s):
+    """A string that IS a mutating SQL statement: anchored write keyword plus
+    its follower token within SQL-typical distance ('DELETE FROM', 'UPDATE
+    <table> SET'). Prose like 'Update only the fields...' or 'delete this
+    file from the workspace' does not match."""
+    kws = SHARED["permission_signals"].get("write_sql_keywords", [])
+    if not kws:
+        return None
+    s = s.strip().lower()
+    m = re.match(r"^(%s)\b" % "|".join(map(re.escape, kws)), s)
+    if not m:
+        return None
+    followers, max_dist = _SQL_FOLLOWERS.get(m.group(1), ((), 0))
+    tokens = re.findall(r"[a-z_][\w.]*", s[m.end():])[:max_dist]
+    if any(f in tokens for f in followers):
+        return m.group(1).upper()
+    return None
+
+
 def _write_signals(fn, mods, hop_into):
-    P = SHARED["permission_signals"]; seen = set()
+    P = SHARED["permission_signals"]; seen, sqls = set(), set()
     def scan(f):
         for n in ast.walk(f):
             if isinstance(n, ast.Call):
                 seen.add((cname(n.func) or "").lower())
+            elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                hit = _sql_write_hit(n.value)
+                if hit: sqls.add(hit)
+            elif isinstance(n, ast.JoinedStr):     # f-string SQL: join the fragments
+                txt = " ? ".join(p.value for p in n.values
+                                 if isinstance(p, ast.Constant) and isinstance(p.value, str))
+                hit = _sql_write_hit(txt)
+                if hit: sqls.add(hit)
     scan(fn)
     for called in list(seen):
         if any(called.startswith(h) for h in hop_into):
@@ -879,7 +917,7 @@ def _write_signals(fn, mods, hop_into):
             if hf: scan(hf)
     writes = [c for c in seen if any(c.startswith(x) for x in P["write_method_prefixes"])]
     http = [c for c in seen if c in P["write_http_verbs"]]
-    return writes, http, seen
+    return writes, http, sqls, seen
 
 
 def _find_fn(mods, name):
@@ -903,10 +941,11 @@ def classify_permission(tool, mods, prof, handler_of):
     if any(tool.startswith(x) for x in P["read_method_prefixes"]):
         ev.append(f"name '{tool}' implies read")
     if fn:
-        writes, http, _ = _write_signals(fn, mods, hop)
+        writes, http, sqls, _ = _write_signals(fn, mods, hop)
         if writes: ev.append("mutating call: " + ", ".join(sorted(set(writes))))
         if http: ev.append("HTTP write: " + ", ".join(sorted(set(http))))
-        if writes or http:
+        if sqls: ev.append("SQL write: " + ", ".join(sorted(sqls)))
+        if writes or http or sqls:
             return "write", "; ".join(ev)
     if any("read" in e for e in ev) and not any("mutat" in e or "HTTP" in e for e in ev):
         return "read_unverified", "; ".join(ev) + " — no mutating call; needs human verification"
