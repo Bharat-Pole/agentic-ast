@@ -9,6 +9,8 @@ Layering rule (the whole point of the architecture):
   - A human verifies everything in `open_questions` and every tool permission.
 """
 from __future__ import annotations
+import hashlib
+import json as _json
 
 
 def build_canonical(evidence: dict, resolution: dict, meta: dict) -> dict:
@@ -16,12 +18,28 @@ def build_canonical(evidence: dict, resolution: dict, meta: dict) -> dict:
     cfg = evidence["config"]
     res = resolution or {}
 
-    prompts = []
+    # prompts deduped by content hash: repos with dead agent copies repeat the
+    # same multi-KB instructions verbatim — store the text once, list every
+    # agent/location sharing it. A dead copy whose prompt DIFFERS from the live
+    # one shows up as a separate entry, which is evidence, not noise.
+    prompts, by_hash = [], {}
     for a in ast.get("agents", []):
         sp = a["fields"].get("system_prompt_ref")
-        if sp:
-            prompts.append({"agent": a["name"], "system_prompt_ref": sp,
-                            "provenance": ast["provenance"].get(f"agents.{a['name']}.system_prompt_ref")})
+        if not sp:
+            continue
+        raw = sp if isinstance(sp, str) else _json.dumps(sp, sort_keys=True, default=str)
+        h = hashlib.sha256(raw.encode()).hexdigest()[:12]
+        if h in by_hash:
+            by_hash[h]["shared_by"].append(
+                {"agent": a["name"], "location": a.get("location"),
+                 "reachable": a.get("reachable", True)})
+            continue
+        entry = {"agent": a["name"], "system_prompt_ref": sp, "sha256_12": h,
+                 "shared_by": [{"agent": a["name"], "location": a.get("location"),
+                                "reachable": a.get("reachable", True)}],
+                 "provenance": ast["provenance"].get(f"agents.{a['name']}.system_prompt_ref")}
+        by_hash[h] = entry
+        prompts.append(entry)
 
     tools_out = []
     rec_by_tool = {p["tool"]: p for p in res.get("tool_permissions", [])}
