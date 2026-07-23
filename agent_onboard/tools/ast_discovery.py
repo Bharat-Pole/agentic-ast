@@ -47,11 +47,22 @@ class Mod:
                 ek = _env_read(n.value)           # X = os.getenv("KEY", default)
                 if ek:
                     self.env_consts[n.targets[0].id] = (ek[0], ek[1], n.lineno)
+        pkg = _module_dotted(self.rel)            # own package, for relative imports
+        if not self.rel.replace("\\", "/").endswith("__init__.py"):
+            pkg = pkg.rsplit(".", 1)[0] if "." in pkg else ""
         for n in ast.walk(tree):
-            if isinstance(n, ast.ImportFrom) and n.module:
-                self.import_lines.append(n.module)
+            if isinstance(n, ast.ImportFrom):
+                mod_str = n.module or ""
+                if n.level:                       # relative -> absolute dotted
+                    parts = pkg.split(".") if pkg else []
+                    if n.level > 1:
+                        parts = parts[: max(0, len(parts) - (n.level - 1))]
+                    mod_str = ".".join(parts + ([mod_str] if mod_str else []))
+                if not mod_str:
+                    continue
+                self.import_lines.append(mod_str)
                 for a in n.names:
-                    self.imports[a.asname or a.name] = n.module
+                    self.imports[a.asname or a.name] = mod_str
             elif isinstance(n, ast.Import):
                 for a in n.names:
                     self.import_lines.append(a.name)
@@ -144,6 +155,61 @@ def _lookup_symbol(mod, src_module, name, depth=0, seen=None):
     if name in tm.imports:                        # re-export (e.g. package __init__)
         return _lookup_symbol(tm, tm.imports[name], name, depth + 1, seen)
     return None
+
+
+# ============================================================ import graph
+def build_import_graph(mods, index):
+    """rel path -> set of rel paths it imports (repo-internal edges only)."""
+    graph = {}
+    for m in mods:
+        edges = set()
+        for ln in set(m.import_lines):
+            tm = index.get(ln)
+            if tm is not None and tm is not m:
+                edges.add(tm.rel)
+        for name, src in m.imports.items():       # `from pkg import name` -> pkg.name
+            tm = index.get(f"{src}.{name}") or index.get(src)
+            if tm is not None and tm is not m:
+                edges.add(tm.rel)
+        graph[m.rel] = edges
+    return graph
+
+
+_CONVENTIONAL_ENTRIES = {"main.py", "__main__.py", "app.py", "run.py", "run_api.py",
+                         "server.py", "api.py", "cli.py", "manage.py", "streamlit_app.py"}
+
+
+def entry_seeds(mods, prof):
+    """Plausible process entry points: conventional entry filenames (profile's
+    plus built-ins) at ANY depth — src-layouts keep main.py under src/ —
+    repo-root scripts, and modules under serving dirs (api/, server/, ...)."""
+    conv = _CONVENTIONAL_ENTRIES | set(prof.get("entry_point", {}).get("conventional_files", []))
+    seeds = []
+    for m in mods:
+        rel = m.rel.replace("\\", "/")
+        fname = rel.rsplit("/", 1)[-1]
+        top = rel.split("/", 1)[0] if "/" in rel else ""
+        if fname in conv or "/" not in rel or top in {"api", "app", "apps", "server", "routes"}:
+            seeds.append(m.rel)
+    return seeds
+
+
+def reachable_set(graph, seeds):
+    seen, stack = set(), [s for s in seeds if s in graph]
+    while stack:
+        cur = stack.pop()
+        if cur not in seen:
+            seen.add(cur)
+            stack.extend(graph.get(cur, ()))
+    return seen
+
+
+def _fn_modules(mods, name):
+    """ALL modules defining a function of this name — duplicated tool handlers
+    (live + dead copies) must count as reachable if ANY defining copy is."""
+    return [m.rel for m in mods
+            if any(isinstance(fn, ast.FunctionDef) and fn.name == name
+                   for fn in ast.walk(m.tree))]
 
 
 def _default_probe(mod, leaf):
@@ -984,6 +1050,27 @@ def discover(root: "Path", forced=None) -> dict:
     model = MODEL_STRATEGIES[prof["model"]["strategy"]](mods, prof["model"], agents)
     tools = TOOL_STRATEGIES[prof["tools"]["strategy"]](mods, prof["tools"], agents, prof)
 
+    # import-graph reachability: annotate + demote, never delete — dead copies
+    # (old versions of an agent) stay visible but flagged for the LLM/human.
+    index = mods[0].symtab if mods else {}
+    graph = build_import_graph(mods, index)
+    seeds = entry_seeds(mods, prof)
+    reach = reachable_set(graph, seeds)
+    for a in agents:
+        a["reachable"] = (a.get("location") or "").rsplit(":", 1)[0] in reach
+    # inconclusive valve: if the graph reaches NO agent (bad seeds, dynamic
+    # imports), demoting everything would be pure noise — flag and stand down.
+    inconclusive = bool(agents) and not any(a["reachable"] for a in agents)
+    if inconclusive:
+        for a in agents:
+            a["reachable"] = True
+    agents.sort(key=lambda a: not a["reachable"])          # stable: reachable first
+    for t in tools:
+        srcs = _fn_modules(mods, (t.get("handler") or t["name"]).rsplit(".", 1)[-1])
+        if t.get("registered_at"):
+            srcs.append(t["registered_at"].rsplit(":", 1)[0])
+        t["reachable"] = True if inconclusive or not srcs else any(s in reach for s in srcs)
+
     coord_key = prof.get("entry_point", {}).get("coordinator_name_contains")
     if coord_key:
         entry = next((a["name"] for a in agents if coord_key in a["name"]), None)
@@ -1003,6 +1090,12 @@ def discover(root: "Path", forced=None) -> dict:
     else:
         root_candidates = roots if not gentry else [gentry]
     root_candidates = list(dict.fromkeys(root_candidates))
+    reach_by_name = {}
+    for a in agents:
+        reach_by_name[a["name"]] = reach_by_name.get(a["name"], False) or a["reachable"]
+    root_candidates = [n for n in root_candidates if reach_by_name.get(n, True)] + \
+                      [n for n in root_candidates if not reach_by_name.get(n, True)]
+    unreachable_candidates = [n for n in root_candidates if not reach_by_name.get(n, True)]
 
     writes = [t["name"] for t in tools if t["tool_permission"] == "write"]
     unver = [t["name"] for t in tools]
@@ -1010,9 +1103,15 @@ def discover(root: "Path", forced=None) -> dict:
         "source_framework": "generic" if generic else fw,
         "generic_mode": generic, "detection_evidence": ev[:4],
         "orchestration": {"orchestration_type": otype, "entry_point": entry,
-                          "entry_point_candidates": root_candidates, "sub_agents": subs},
+                          "entry_point_candidates": root_candidates,
+                          "unreachable_candidates": unreachable_candidates, "sub_agents": subs},
+        "reachability": {"seeds": sorted(seeds), "reachable_module_count": len(reach),
+                         "inconclusive": inconclusive},
         "agents": [{"name": a["name"], "location": a["location"], "fields": a["fields"],
-                    "children": a["children"], "tools": a["tools"]} for a in agents],
+                    "children": a["children"], "tools": a["tools"],
+                    "reachable": a["reachable"],
+                    **({"discovery_confidence": a["discovery_confidence"]}
+                       if "discovery_confidence" in a else {})} for a in agents],
         "model": model, "tools": tools, "graph": {"edges": edges},
         "provenance": {f"agents.{a['name']}.{k}": v for a in agents for k, v in a["_prov"].items()},
         "build_blockers": {"unverified_permissions": unver, "write_tools": writes},
