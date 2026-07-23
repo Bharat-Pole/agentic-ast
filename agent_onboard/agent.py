@@ -164,8 +164,14 @@ def onboard(root: str, llm, verbose: bool = True) -> dict:
         for call in result.tool_calls:
             if call["name"] == "submit_resolution":
                 resolution = call.get("args", {}).get("resolution")
-                if verbose and resolution is not None:
-                    print("  [llm] final: submitted resolution after nudge")
+                if resolution is not None:
+                    # nudge submissions are accepted unvalidated (degraded run) —
+                    # record it so downstream sees WHY fields may be missing
+                    validation["nudge_path"] = True
+                    validation["first_submission_missing"] = _validate_resolution(
+                        resolution, evidence)
+                    if verbose:
+                        print("  [llm] final: submitted resolution after nudge")
                 break
 
     if resolution is None:
