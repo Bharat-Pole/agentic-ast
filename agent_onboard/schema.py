@@ -52,6 +52,7 @@ def build_canonical(evidence: dict, resolution: dict, meta: dict) -> dict:
             "detection_evidence": ast.get("detection_evidence"),
             "git": meta.get("git"),
             "module_count": ast.get("module_count"),
+            "resolution_validation": meta.get("resolution_validation"),
             "boundary_note": "LLM reasoned over deterministic evidence; it did not parse "
                              "code or view raw secrets. All permissions and open questions "
                              "require human verification.",

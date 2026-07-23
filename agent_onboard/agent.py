@@ -69,6 +69,25 @@ def _gather_evidence(root: Path) -> dict:
     }
 
 
+def _validate_resolution(res, evidence) -> list:
+    """Deterministic completeness check on a submitted resolution. Returns
+    human-readable missing-field descriptions (empty = acceptable)."""
+    if not isinstance(res, dict):
+        return ["resolution object missing or not a dict"]
+    problems = []
+    ast_ev = evidence.get("ast", {})
+    if ast_ev.get("agents") and not (res.get("entry_point") or {}).get("chosen"):
+        problems.append("entry_point.chosen")
+    tool_names = {t["name"] for t in ast_ev.get("tools", [])}
+    covered = {p.get("tool") for p in res.get("tool_permissions", []) if isinstance(p, dict)}
+    missing = sorted(tool_names - covered)
+    if missing:
+        problems.append("tool_permissions for: " + ", ".join(missing))
+    if not res.get("open_questions_for_human"):
+        problems.append("open_questions_for_human")
+    return problems
+
+
 def _dispatch(call: dict, root: Path):
     n, a = call["name"], call.get("args", {})
     if n == "find_symbol":
@@ -90,6 +109,7 @@ def onboard(root: str, llm, verbose: bool = True) -> dict:
     # first message = the evidence bundle (LLM reads facts, never raw source)
     messages = [{"role": "user", "content": json.dumps(evidence, default=str)}]
     resolution = None
+    validation = {"first_submission_missing": [], "retried": False}
 
     for step in range(MAX_STEPS):
         result = llm.converse(SYSTEM_PROMPT, messages, TOOL_DECLS)
@@ -98,7 +118,29 @@ def onboard(root: str, llm, verbose: bool = True) -> dict:
             break
         for call in result.tool_calls:
             if call["name"] == "submit_resolution":
-                resolution = call["args"]["resolution"]
+                candidate = call.get("args", {}).get("resolution")
+                if not validation["retried"]:
+                    problems = _validate_resolution(candidate, evidence)
+                    if problems:
+                        # one corrective round-trip; the second submission is
+                        # accepted as-is (gaps stay visible in _meta)
+                        validation["first_submission_missing"] = problems
+                        validation["retried"] = True
+                        messages.append({"role": "model_call", "name": call["name"],
+                                         "args": call.get("args", {}),
+                                         "thought_signature": call.get("thought_signature")})
+                        messages.append({"role": "tool", "name": call["name"],
+                                         "content": json.dumps({
+                                             "error": "incomplete_resolution",
+                                             "missing_fields": problems,
+                                             "instruction": "Call submit_resolution again with a "
+                                                 "COMPLETE object — keep everything you already "
+                                                 "submitted and add the missing fields."})})
+                        if verbose:
+                            print(f"  [llm] step {step+1}: resolution incomplete "
+                                  f"({'; '.join(problems)}) — requested one retry")
+                        break
+                resolution = candidate
                 if verbose: print(f"  [llm] step {step+1}: submitted resolution")
                 break
             out = _dispatch(call, root)
@@ -130,5 +172,6 @@ def onboard(root: str, llm, verbose: bool = True) -> dict:
         resolution = {"open_questions_for_human": ["LLM did not submit a resolution; "
                                                    "deterministic evidence only."]}
 
-    meta = {"llm_backend": type(llm).__name__, "git": evidence["git"]}
+    meta = {"llm_backend": type(llm).__name__, "git": evidence["git"],
+            "resolution_validation": validation}
     return build_canonical(evidence, resolution, meta)
